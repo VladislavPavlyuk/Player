@@ -106,7 +106,7 @@ object Trace {
         val natives = File(nativeDir).list()?.sorted()?.joinToString().orEmpty()
         i(
             "Boot",
-            "Vibe ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) " +
+            "Play ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) " +
                 "sdk=${Build.VERSION.SDK_INT} release=${Build.VERSION.RELEASE} " +
                 "model=${Build.MODEL} device=${Build.DEVICE} product=${Build.PRODUCT} " +
                 "abi=[$abi] fingerprint=${Build.FINGERPRINT}"

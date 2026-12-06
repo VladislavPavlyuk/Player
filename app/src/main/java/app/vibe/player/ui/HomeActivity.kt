@@ -102,7 +102,7 @@ class HomeActivity : BaseActivity() {
             setTextColor(Color.WHITE)
             textSize = 18f
             setPadding(48, 48, 48, 48)
-            this.text = "Vibe failed while opening.\n\n$detail\nLog file:\n${Trace.SAVE_PATH}\n${BootFile.lastFailure}"
+            this.text = "Play failed while opening.\n\n$detail\nLog file:\n${Trace.SAVE_PATH}\n${BootFile.lastFailure}"
         }
         setContentView(ScrollView(this).apply { addView(text) })
     }
