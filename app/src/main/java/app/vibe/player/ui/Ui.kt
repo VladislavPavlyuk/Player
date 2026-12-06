@@ -7,7 +7,7 @@ import android.view.ViewOutlineProvider
 import androidx.core.content.ContextCompat
 import app.vibe.player.R
 
-fun View.vibeFocus(radiusDp: Float = 22f) {
+fun View.vibeFocus(radiusDp: Float = 22f, onFocus: ((Boolean) -> Unit)? = null) {
     val density = resources.displayMetrics.density
     outlineProvider = ViewOutlineProvider.BACKGROUND
     clipToOutline = true
@@ -24,6 +24,7 @@ fun View.vibeFocus(radiusDp: Float = 22f) {
     paint(isFocused)
     setOnFocusChangeListener { view, focused ->
         paint(focused)
+        onFocus?.invoke(focused)
         view.pivotX = view.width / 2f
         view.pivotY = view.height / 2f
         view.animate()

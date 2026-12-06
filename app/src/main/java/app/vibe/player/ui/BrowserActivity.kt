@@ -4,29 +4,42 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.View
+import android.widget.ImageView
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import app.vibe.player.App
 import app.vibe.player.Entry
 import app.vibe.player.EntryKind
 import app.vibe.player.PlayRequest
+import app.vibe.player.R
 import app.vibe.player.databinding.ActivityBrowserBinding
 import app.vibe.player.externalVolumes
+import app.vibe.player.folderArt
+import app.vibe.player.formatSize
+import app.vibe.player.formatTime
 import app.vibe.player.friendly
 import app.vibe.player.internalRoot
+import app.vibe.player.isImage
 import app.vibe.player.isSub
 import app.vibe.player.isVideo
-import app.vibe.player.metaLine
 import app.vibe.player.naturalCompare
 import app.vibe.player.net.Dlna
 import app.vibe.player.net.SmbLink
 import app.vibe.player.log.Trace
+import app.vibe.player.posterFor
+import app.vibe.player.prettyTitle
 import app.vibe.player.smbKey
+import app.vibe.player.Watch
 import app.vibe.player.subMatches
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -46,7 +59,16 @@ class BrowserActivity : BaseActivity() {
     private var control = ""
     private var askedPerm = false
     private var generation = 0
-    private val adapter = EntryAdapter(::onClick) {}
+    private var grid = false
+    private var focused: Entry? = null
+    private val prefs by lazy { getSharedPreferences("vibe.browser", MODE_PRIVATE) }
+    private val adapter = EntryAdapter(::onClick, {}, ::options, ::showPreview, ::loadThumb)
+    private val gaps = object : RecyclerView.ItemDecoration() {
+        override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: RecyclerView.State) {
+            val px = if (grid) (6 * resources.displayMetrics.density).toInt() else 0
+            outRect.set(px, px, px, px)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,10 +81,31 @@ class BrowserActivity : BaseActivity() {
         pass = intent.getStringExtra(EXTRA_PASS).orEmpty()
         domain = intent.getStringExtra(EXTRA_DOMAIN).orEmpty()
         control = intent.getStringExtra(EXTRA_CONTROL).orEmpty()
-        binding.list.layoutManager = LinearLayoutManager(this)
         binding.list.adapter = adapter
+        binding.list.addItemDecoration(gaps)
         binding.back.setOnClickListener { goBack() }
         binding.grant.setOnClickListener { askStorage() }
+        binding.fileOptions.setOnClickListener { optionsOfFocused() }
+        binding.viewList.setOnClickListener { if (grid) setGrid(false) }
+        binding.viewGrid.setOnClickListener { if (!grid) setGrid(true) }
+        binding.shotPlay.setOnClickListener {
+            val entry = focused ?: return@setOnClickListener
+            if (entry.kind == EntryKind.VIDEO) play(entry, false)
+        }
+        binding.shotRestart.setOnClickListener {
+            val entry = focused ?: return@setOnClickListener
+            if (entry.kind == EntryKind.VIDEO) play(entry, true)
+        }
+        binding.shotOpen.setOnClickListener {
+            val entry = focused ?: return@setOnClickListener
+            onClick(entry)
+        }
+        binding.shotOptions.setOnClickListener {
+            val entry = focused ?: return@setOnClickListener
+            options(entry)
+        }
+        grid = prefs.getBoolean("grid", false)
+        applyLayout()
         when (mode) {
             Mode.INTERNAL -> stack.addLast(internalRoot().absolutePath)
             Mode.EXTERNAL -> Unit
@@ -72,6 +115,11 @@ class BrowserActivity : BaseActivity() {
                 crumbs.addLast(intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "Library" })
             }
         }
+    }
+
+    override fun onStop() {
+        Posters.close()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -92,6 +140,14 @@ class BrowserActivity : BaseActivity() {
     @Deprecated("Back is the remote key on GMUI 3.2")
     override fun onBackPressed() {
         goBack()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_INFO) {
+            optionsOfFocused()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun askStorage() {
@@ -141,6 +197,8 @@ class BrowserActivity : BaseActivity() {
         val snapshot = stack.toList()
         val crumbSnap = crumbs.toList()
         Trace.i("Browse", "load mode=$mode stack=${snapshot.joinToString(" > ")}")
+        focused = null
+        resetPreview()
         binding.loading.visibility = View.VISIBLE
         binding.error.visibility = View.GONE
         binding.grant.visibility = View.GONE
@@ -155,6 +213,7 @@ class BrowserActivity : BaseActivity() {
             result.onSuccess { entries ->
                 Trace.i("Browse", "loaded ${entries.size} rows mode=$mode")
                 adapter.submit(entries)
+                fillDurations(gen, entries)
                 if (entries.isEmpty()) {
                     binding.error.visibility = View.VISIBLE
                     binding.error.text = "No videos in this folder."
@@ -169,7 +228,7 @@ class BrowserActivity : BaseActivity() {
     }
 
     private fun fetch(snapshot: List<String>): List<Entry> {
-        val marks = App.from(this).resumes.positions()
+        val marks = App.from(this).resumes.watches()
         return when (mode) {
             Mode.INTERNAL -> localDir(File(snapshot.last()), snapshot, marks)
             Mode.EXTERNAL -> if (snapshot.isEmpty()) volumes() else localDir(File(snapshot.last()), snapshot, marks)
@@ -191,8 +250,10 @@ class BrowserActivity : BaseActivity() {
         }
     }
 
-    private fun localDir(dir: File, snapshot: List<String>, marks: Map<String, Long>): List<Entry> {
+    private fun localDir(dir: File, snapshot: List<String>, marks: Map<String, Watch>): List<Entry> {
         val files = dir.listFiles() ?: throw java.io.IOException("Can't read ${dir.absolutePath}")
+        val images = files.filter { it.isFile && !it.name.startsWith(".") && isImage(it.name) }
+            .map { it.name to it.absolutePath }
         val entries = mutableListOf<Entry>()
         if (canPop(snapshot)) {
             entries += Entry(EntryKind.UP, "Up", dir.parentFile?.name.orEmpty(), "")
@@ -200,7 +261,8 @@ class BrowserActivity : BaseActivity() {
         files.filter { it.isDirectory && !it.name.startsWith(".") }
             .sortedWith { a, b -> naturalCompare(a.name, b.name) }
             .forEach { folder ->
-                entries += Entry(EntryKind.DIR, folder.name, "Folder", folder.absolutePath)
+                val art = folderArt(folder).ifBlank { posterFor(folder.name, images) }
+                entries += Entry(EntryKind.DIR, folder.name, "Folder", folder.absolutePath, poster = art)
             }
         val subs = files.filter { it.isFile && isSub(it.name) }
         files.filter { it.isFile && isVideo(it.name) }
@@ -212,21 +274,24 @@ class BrowserActivity : BaseActivity() {
                     movie.absolutePath
                 }
                 val sidecars = subs.filter { subMatches(movie.name, it.name) }.map { it.absolutePath }
-                val resume = marks[key] ?: marks[movie.absolutePath] ?: 0L
+                val watch = marks[key] ?: marks[movie.absolutePath]
+                val known = Posters.duration(this, "vid:$key:${movie.length()}")
                 entries += Entry(
                     kind = EntryKind.VIDEO,
                     title = movie.name,
-                    meta = metaLine(movie.length(), resume),
+                    meta = formatSize(movie.length()).ifBlank { "Video" },
                     path = key,
                     size = movie.length(),
-                    resumeMs = resume,
+                    resumeMs = watch?.positionMs ?: 0L,
                     subs = sidecars,
+                    poster = posterFor(movie.name, images),
+                    durationMs = maxOf(watch?.durationMs ?: 0L, known),
                 )
             }
         return entries
     }
 
-    private fun smbDir(path: String, snapshot: List<String>, marks: Map<String, Long>): List<Entry> {
+    private fun smbDir(path: String, snapshot: List<String>, marks: Map<String, Watch>): List<Entry> {
         SmbLink(host, user, pass, domain).use { link ->
             link.disk(share).use { disk ->
                 val listed = link.list(disk, path)
@@ -236,8 +301,16 @@ class BrowserActivity : BaseActivity() {
                 val dirs = listed.filter { it.fileName != "." && it.fileName != ".." && SmbLink.isDirectory(it) }
                     .sortedWith { a, b -> naturalCompare(a.fileName, b.fileName) }
                 val files = listed.filter { it.fileName != "." && it.fileName != ".." && !SmbLink.isDirectory(it) }
+                val images = files.filter { isImage(it.fileName) }
+                    .map { it.fileName to childPath(path, it.fileName) }
                 dirs.forEach { info ->
-                    entries += Entry(EntryKind.DIR, info.fileName, "Folder", childPath(path, info.fileName))
+                    entries += Entry(
+                        EntryKind.DIR,
+                        info.fileName,
+                        "Folder",
+                        childPath(path, info.fileName),
+                        poster = posterFor(info.fileName, images),
+                    )
                 }
                 val subs = files.filter { isSub(it.fileName) }
                 files.filter { isVideo(it.fileName) }
@@ -247,15 +320,18 @@ class BrowserActivity : BaseActivity() {
                         val key = smbKey(user, host, share, full)
                         val sidecars = subs.filter { subMatches(info.fileName, it.fileName) }
                             .map { childPath(path, it.fileName) }
-                        val resume = marks[key] ?: 0L
+                        val watch = marks[key]
+                        val known = Posters.duration(this, "smbvid:$host/$share/$full:${info.endOfFile}")
                         entries += Entry(
                             kind = EntryKind.VIDEO,
                             title = info.fileName,
-                            meta = metaLine(info.endOfFile, resume),
+                            meta = formatSize(info.endOfFile).ifBlank { "Video" },
                             path = full,
                             size = info.endOfFile,
-                            resumeMs = resume,
+                            resumeMs = watch?.positionMs ?: 0L,
                             subs = sidecars,
+                            poster = posterFor(info.fileName, images),
+                            durationMs = maxOf(watch?.durationMs ?: 0L, known),
                         )
                     }
                 if (names.isEmpty() && entries.none { it.kind == EntryKind.VIDEO || it.kind == EntryKind.DIR }) {
@@ -266,7 +342,7 @@ class BrowserActivity : BaseActivity() {
         }
     }
 
-    private fun dlnaDir(objectId: String, snapshot: List<String>, marks: Map<String, Long>): List<Entry> {
+    private fun dlnaDir(objectId: String, snapshot: List<String>, marks: Map<String, Watch>): List<Entry> {
         val nodes = Dlna.browse(control, objectId)
         val entries = mutableListOf<Entry>()
         if (canPop(snapshot)) entries += Entry(EntryKind.UP, "Up", "", "")
@@ -275,14 +351,15 @@ class BrowserActivity : BaseActivity() {
                 val meta = if (node.childCount > 0) "${node.childCount}" else "Folder"
                 entries += Entry(EntryKind.DIR, node.title, meta, node.id)
             } else if (!node.url.isNullOrBlank()) {
-                val resume = marks[node.url] ?: 0L
+                val watch = marks[node.url]
                 entries += Entry(
                     kind = EntryKind.VIDEO,
                     title = node.title,
-                    meta = metaLine(node.size, resume),
+                    meta = formatSize(node.size).ifBlank { "Video" },
                     path = node.url,
                     size = node.size,
-                    resumeMs = resume,
+                    resumeMs = watch?.positionMs ?: 0L,
+                    durationMs = watch?.durationMs ?: 0L,
                 )
             }
         }
@@ -292,6 +369,207 @@ class BrowserActivity : BaseActivity() {
     private fun childPath(parent: String, name: String): String {
         val base = SmbLink.normalize(parent)
         return if (base.isEmpty()) name else "$base\\$name"
+    }
+
+    private fun setGrid(enabled: Boolean) {
+        grid = enabled
+        prefs.edit().putBoolean("grid", enabled).apply()
+        applyLayout()
+    }
+
+    private fun applyLayout() {
+        val density = resources.displayMetrics.density
+        val previewPx = if (grid) 0 else (280 * density).toInt()
+        val span = ((resources.displayMetrics.widthPixels - previewPx - 56 * density) / (210 * density))
+            .toInt()
+            .coerceIn(2, 6)
+        binding.list.layoutManager = if (grid) GridLayoutManager(this, span) else LinearLayoutManager(this)
+        binding.preview.visibility = if (grid) View.GONE else View.VISIBLE
+        adapter.grid = grid
+        adapter.notifyDataSetChanged()
+        binding.list.invalidateItemDecorations()
+        val amber = ContextCompat.getColor(this, R.color.amber)
+        val ivory = ContextCompat.getColor(this, R.color.ivory)
+        binding.viewList.setTextColor(if (grid) ivory else amber)
+        binding.viewGrid.setTextColor(if (grid) amber else ivory)
+    }
+
+    private fun loadThumb(entry: Entry, image: ImageView) {
+        val mark = (image.parent as? android.view.ViewGroup)?.findViewById<android.widget.TextView>(R.id.mark)
+        val spec = specFor(entry)
+        image.setImageDrawable(null)
+        image.visibility = View.GONE
+        mark?.visibility = View.VISIBLE
+        if (spec == null) return
+        Posters.load(this, image, spec) { bmp ->
+            if (isDestroyed) return@load
+            image.setImageBitmap(bmp)
+            image.visibility = View.VISIBLE
+            mark?.visibility = View.GONE
+        }
+    }
+
+    private fun fillDurations(gen: Int, entries: List<Entry>) {
+        entries.forEach { entry ->
+            if (entry.kind != EntryKind.VIDEO || entry.durationMs > 0L) return@forEach
+            val spec = durationSpec(entry) ?: return@forEach
+            Posters.ensureDuration(this, spec) { ms ->
+                if (gen != generation || isDestroyed) return@ensureDuration
+                adapter.updateDuration(entry.path, ms)
+            }
+        }
+    }
+
+    private fun durationSpec(entry: Entry): Posters.Spec? = when (mode) {
+        Mode.INTERNAL, Mode.EXTERNAL -> Posters.Spec(
+            key = "vid:${entry.path}:${entry.size}",
+            localVideo = entry.path,
+        )
+        Mode.SMB -> Posters.Spec(
+            key = "smbvid:$host/$share/${entry.path}:${entry.size}",
+            smbMedia = Posters.SmbPoster(host, share, user, pass, domain, entry.path, entry.size),
+        )
+        Mode.DLNA -> null
+    }
+
+    private fun specFor(entry: Entry): Posters.Spec? {
+        if (entry.kind != EntryKind.VIDEO && entry.kind != EntryKind.DIR) return null
+        return when (mode) {
+            Mode.INTERNAL, Mode.EXTERNAL -> when {
+                entry.poster.isNotBlank() -> Posters.Spec(key = "img:${entry.poster}", localImage = entry.poster)
+                entry.kind == EntryKind.VIDEO -> Posters.Spec(
+                    key = "vid:${entry.path}:${entry.size}",
+                    localVideo = entry.path,
+                )
+                else -> null
+            }
+            Mode.SMB -> if (entry.poster.isBlank()) {
+                null
+            } else {
+                Posters.Spec(
+                    key = "smb:$host/$share/${entry.poster}",
+                    smb = Posters.SmbPoster(host, share, user, pass, domain, entry.poster),
+                )
+            }
+            Mode.DLNA -> null
+        }
+    }
+
+    private fun showPreview(entry: Entry) {
+        focused = entry
+        val video = entry.kind == EntryKind.VIDEO
+        val folder = entry.kind == EntryKind.DIR || entry.kind == EntryKind.UP
+        binding.shot.setImageDrawable(null)
+        binding.shot.visibility = View.GONE
+        binding.shotMark.visibility = View.VISIBLE
+        binding.shotMark.text = when (entry.kind) {
+            EntryKind.VIDEO -> monogram(prettyTitle(entry.title))
+            EntryKind.DIR -> "DIR"
+            EntryKind.UP -> "UP"
+            else -> "Play"
+        }
+        binding.shotFrame.setBackgroundColor(
+            if (video || entry.kind == EntryKind.DIR) washFor(entry.title)
+            else ContextCompat.getColor(this, R.color.panel),
+        )
+        binding.shotTitle.text = if (video) prettyTitle(entry.title) else entry.title
+        val subs = if (entry.subs.isNotEmpty()) "   /   Subs ${entry.subs.size}" else ""
+        binding.shotMeta.text = entry.meta + subs
+        binding.shotPath.text = entry.path
+        binding.shotPlay.visibility = if (video) View.VISIBLE else View.GONE
+        binding.shotRestart.visibility = if (video && entry.resumeMs >= 1_500L) View.VISIBLE else View.GONE
+        binding.shotOpen.visibility = if (folder) View.VISIBLE else View.GONE
+        binding.shotOptions.visibility = if (video || entry.kind == EntryKind.DIR) View.VISIBLE else View.GONE
+        val spec = specFor(entry) ?: return
+        Posters.load(this, binding.shot, spec, onDuration = { ms ->
+            if (isDestroyed || focused !== entry || ms <= 0L) return@load
+            binding.shotMeta.text = entry.meta + subs + "   /   " + formatTime(ms)
+        }) { bmp ->
+            if (isDestroyed || focused !== entry) return@load
+            binding.shot.setImageBitmap(bmp)
+            binding.shot.visibility = View.VISIBLE
+            binding.shotMark.visibility = View.GONE
+        }
+    }
+
+    private fun resetPreview() {
+        binding.shot.setImageDrawable(null)
+        binding.shot.visibility = View.GONE
+        binding.shotMark.visibility = View.VISIBLE
+        binding.shotMark.text = "Play"
+        binding.shotFrame.setBackgroundColor(ContextCompat.getColor(this, R.color.panel))
+        binding.shotTitle.text = "Preview"
+        binding.shotMeta.text = "Focus a file or folder."
+        binding.shotPath.text = ""
+        binding.shotPlay.visibility = View.GONE
+        binding.shotRestart.visibility = View.GONE
+        binding.shotOpen.visibility = View.GONE
+        binding.shotOptions.visibility = View.GONE
+    }
+
+    private fun optionsOfFocused() {
+        val entry = focused
+        if (entry == null || (entry.kind != EntryKind.VIDEO && entry.kind != EntryKind.DIR)) {
+            binding.error.visibility = View.VISIBLE
+            binding.error.text = "Focus a file or folder, then Options."
+            return
+        }
+        binding.error.visibility = View.GONE
+        options(entry)
+    }
+
+    private fun options(entry: Entry) {
+        focused = entry
+        showPreview(entry)
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        when (entry.kind) {
+            EntryKind.VIDEO -> {
+                actions += "Play" to { play(entry, false) }
+                if (entry.resumeMs >= 1_500L) {
+                    actions += "Play from start" to { play(entry, true) }
+                    actions += "Forget position" to {
+                        App.from(this).resumes.delete(playRequest(entry).key)
+                        load()
+                    }
+                }
+            }
+            EntryKind.DIR -> actions += "Open" to { onClick(entry) }
+            else -> return
+        }
+        actions += "Details" to { details(entry) }
+        AlertDialog.Builder(this, R.style.Theme_Vibe_Dialog)
+            .setTitle(if (entry.kind == EntryKind.VIDEO) prettyTitle(entry.title) else entry.title)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                actions[which].second()
+            }
+            .show()
+    }
+
+    private fun details(entry: Entry) {
+        val spec = specFor(entry)
+        val duration = if (spec == null) 0L else Posters.duration(this, spec.key)
+        val text = buildString {
+            append(entry.title).append("\n\n")
+            if (entry.kind == EntryKind.DIR) append("Folder\n")
+            val size = formatSize(entry.size)
+            if (size.isNotEmpty()) append("Size  ").append(size).append('\n')
+            if (duration > 0L) append("Length  ").append(formatTime(duration)).append('\n')
+            if (entry.resumeMs >= 1_500L) append("Resume  ").append(formatTime(entry.resumeMs)).append('\n')
+            if (entry.subs.isNotEmpty()) append("Subtitles  ").append(entry.subs.size).append('\n')
+            if (entry.poster.isNotBlank()) append("Preview image\n")
+            append('\n').append(entry.path.ifBlank { "—" })
+        }
+        AlertDialog.Builder(this, R.style.Theme_Vibe_Dialog)
+            .setTitle("Details")
+            .setMessage(text)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun play(entry: Entry, fromStart: Boolean) {
+        val request = playRequest(entry)
+        if (fromStart) App.from(this).resumes.delete(request.key)
+        startActivity(request.toIntent(this))
     }
 
     private fun onClick(entry: Entry) {

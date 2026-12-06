@@ -17,6 +17,8 @@ val VIDEO_EXT = setOf(
 
 val SUB_EXT = setOf("srt", "ass", "ssa", "vtt", "sub", "idx")
 
+val IMAGE_EXT = setOf("jpg", "jpeg", "png", "webp")
+
 fun extOf(name: String): String {
     val i = name.lastIndexOf('.')
     if (i <= 0 || i == name.lastIndex) return ""
@@ -26,6 +28,28 @@ fun extOf(name: String): String {
 fun isVideo(name: String): Boolean = extOf(name) in VIDEO_EXT
 
 fun isSub(name: String): Boolean = extOf(name) in SUB_EXT
+
+fun isImage(name: String): Boolean = extOf(name) in IMAGE_EXT
+
+fun posterFor(fileName: String, images: List<Pair<String, String>>): String {
+    val stem = fileName.substringBeforeLast('.').lowercase(Locale.ROOT)
+    val wants = setOf(stem, "$stem-poster")
+    return images.firstOrNull { (name, _) ->
+        name.substringBeforeLast('.').lowercase(Locale.ROOT) in wants
+    }?.second.orEmpty()
+}
+
+fun folderArt(dir: File): String {
+    val names = arrayOf(
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "cover.jpg", "cover.png", "poster.jpg", "poster.png", "thumb.jpg",
+    )
+    for (name in names) {
+        val file = File(dir, name)
+        if (file.isFile && file.length() in 1L..8_000_000L) return file.absolutePath
+    }
+    return ""
+}
 
 fun subMatches(videoName: String, subName: String): Boolean {
     val stem = videoName.substringBeforeLast('.').lowercase(Locale.ROOT)

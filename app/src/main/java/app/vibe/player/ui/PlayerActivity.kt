@@ -83,7 +83,9 @@ class PlayerActivity : BaseActivity() {
         binding = ActivityPlayerBinding.inflate(layoutInflater)
         setContentView(binding.root)
         val saved = App.from(this).resumes.get(req.key)
-        resumeAt = saved?.positionMs ?: 0L
+        val savedPos = saved?.positionMs ?: 0L
+        val savedDur = saved?.durationMs ?: 0L
+        resumeAt = if (savedDur > 30_000L && savedPos >= savedDur - 15_000L) 0L else savedPos
         Trace.i("Player", "open kind=${req.kind} title=${req.title} path=${req.path} host=${req.host} share=${req.share} size=${req.size} resume=$resumeAt")
         duration = saved?.durationMs ?: 0L
         audioId = saved?.request?.audioTrack ?: req.audioTrack
@@ -341,7 +343,17 @@ class PlayerActivity : BaseActivity() {
                 ended = true
                 handler.post {
                     try { mp.stop() } catch (_: Exception) {}
-                    request?.let { App.from(this).resumes.delete(it.key) }
+                    request?.let { req ->
+                        val length = mp.length.takeIf { it > 0 } ?: duration
+                        if (length > 0) {
+                            App.from(this).resumes.commit(
+                                req.copy(audioTrack = audioId, spuTrack = spuId),
+                                length,
+                                length,
+                                false,
+                            )
+                        }
+                    }
                     finish()
                 }
             }
@@ -584,7 +596,7 @@ class PlayerActivity : BaseActivity() {
 
     override fun onStop() {
         if (player?.isPlaying == true) player?.pause()
-        persist(player?.time ?: 0L, allowDeleteStart = true)
+        if (!ended) persist(player?.time ?: 0L, allowDeleteStart = true)
         super.onStop()
     }
 

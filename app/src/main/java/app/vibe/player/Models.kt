@@ -15,6 +15,13 @@ data class Entry(
     val size: Long = -1L,
     val resumeMs: Long = 0L,
     val subs: List<String> = emptyList(),
+    val poster: String = "",
+    val durationMs: Long = 0L,
+)
+
+data class Watch(
+    val positionMs: Long,
+    val durationMs: Long,
 )
 
 data class Server(

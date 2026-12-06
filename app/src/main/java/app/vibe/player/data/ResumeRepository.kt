@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import app.vibe.player.PlayRequest
 import app.vibe.player.Resume
+import app.vibe.player.Watch
 
 class ResumeRepository(context: Context) {
     private val db = Helper(context.applicationContext).writableDatabase
@@ -14,12 +15,10 @@ class ResumeRepository(context: Context) {
     @Synchronized
     fun commit(request: PlayRequest, position: Long, duration: Long, allowDeleteStart: Boolean) {
         if (request.key.isBlank()) return
-        if (position < 1_500L) {
+        val finished = duration > 30_000L && position >= duration - 15_000L
+        val stored = if (finished) duration else position
+        if (stored < 1_500L) {
             if (allowDeleteStart) delete(request.key)
-            return
-        }
-        if (duration > 30_000L && position >= duration - 15_000L) {
-            delete(request.key)
             return
         }
         val values = ContentValues().apply {
@@ -34,7 +33,7 @@ class ResumeRepository(context: Context) {
             put("domain", request.domain)
             put("size", request.size)
             put("subs", request.subs.joinToString("\n"))
-            put("pos", position)
+            put("pos", stored)
             put("dur", duration)
             put("audio", request.audioTrack)
             put("spu", request.spuTrack)
@@ -73,10 +72,12 @@ class ResumeRepository(context: Context) {
     }
 
     @Synchronized
-    fun positions(): Map<String, Long> {
-        val out = HashMap<String, Long>()
-        db.rawQuery("SELECT media_key, pos FROM resume WHERE pos >= 1500", null).use { cursor ->
-            while (cursor.moveToNext()) out[cursor.getString(0)] = cursor.getLong(1)
+    fun watches(): Map<String, Watch> {
+        val out = HashMap<String, Watch>()
+        db.rawQuery("SELECT media_key, pos, dur FROM resume WHERE pos >= 1500", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                out[cursor.getString(0)] = Watch(cursor.getLong(1), cursor.getLong(2))
+            }
         }
         return out
     }
