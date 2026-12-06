@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#070708</color>
+    <color name="panel">#14141A</color>
+    <color name="panel2">#1C1C24</color>
+    <color name="line">#2E2E38</color>
+    <color name="ivory">#F4F0E6</color>
+    <color name="mute">#9C978C</color>
+    <color name="amber">#FFB15A</color>
+    <color name="coral">#FF6B4A</color>
+    <color name="focus">#2A2118</color>
+</resources>
