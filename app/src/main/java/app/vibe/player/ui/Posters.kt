@@ -14,7 +14,6 @@ import app.vibe.player.isVideo
 import app.vibe.player.log.Trace
 import app.vibe.player.naturalCompare
 import app.vibe.player.net.SmbLink
-import app.vibe.player.net.StreamProxy
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -119,6 +118,25 @@ object Posters {
     private val cache = LruCache<String, Bitmap>(64)
     private val durations = ConcurrentHashMap<String, Long>()
     private val misses = ConcurrentHashMap<String, String>()
+    private val epoch = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var active: Set<String> = emptySet()
+    @Volatile private var liveLink: SmbLink? = null
+
+    private class Stop : RuntimeException()
+
+    fun retain(keys: Collection<String>) {
+        epoch.incrementAndGet()
+        active = keys.toHashSet()
+        val link = liveLink
+        try {
+            link?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun pulse(stamp: Int) {
+        if (stamp != epoch.get()) throw Stop()
+    }
     private val live = ConcurrentHashMap<Int, Int>()
     private val inflight = HashMap<String, MutableList<Waiter>>()
     private val durationWaiters = HashMap<String, MutableList<(Long) -> Unit>>()
@@ -192,6 +210,7 @@ object Posters {
             fast.execute { showStored(app, spec, stored, id, gen, onBitmap, onDuration) }
             return
         }
+        if (spec.key !in active) return
         enqueue(app, spec, Waiter(id, gen, onBitmap, onDuration))
     }
 
@@ -238,12 +257,27 @@ object Posters {
             first
         }
         if (!start) return
+        val stamp = epoch.get()
         shots.execute {
             val result = try {
-                produce(context, spec)
-            } catch (error: Exception) {
-                Trace.w("Poster", "miss ${spec.key} ${causeOf(error)}", error)
+                if (stamp != epoch.get() || spec.key !in active) throw Stop()
+                produce(context, spec, stamp)
+            } catch (_: Stop) {
                 null
+            } catch (error: Exception) {
+                if (stamp != epoch.get()) null
+                else {
+                    Trace.w("Poster", "miss ${spec.key} ${causeOf(error)}", error)
+                    null
+                }
+            }
+            val dropped = stamp != epoch.get() || spec.key !in active
+            if (dropped) {
+                val again = synchronized(inflight) { inflight.remove(spec.key).orEmpty() }
+                if (again.isNotEmpty() && spec.key in active) {
+                    again.forEach { enqueue(context, spec, it) }
+                }
+                return@execute
             }
             if (result?.bitmap == null) misses.putIfAbsent(spec.key, "no frame")
             val waiters = synchronized(inflight) { inflight.remove(spec.key).orEmpty() }
@@ -316,7 +350,7 @@ object Posters {
         return DurationRead.fromBytes(media.path, bytes)
     }
 
-    private fun produce(context: Context, spec: Spec): Result? {
+    private fun produce(context: Context, spec: Spec, stamp: Int): Result? {
         val jpg = jpgFile(context, spec.key)
         if (jpg.isFile) {
             val bitmap = decodePath(jpg.absolutePath)
@@ -326,9 +360,9 @@ object Posters {
         }
         val made = when {
             !spec.folder.isNullOrBlank() -> folderLocal(spec.folder, spec.localImage)
-            spec.smbFolder != null -> folderSmb(spec.smbFolder, spec.smb)
+            spec.smbFolder != null -> folderSmb(context, spec.smbFolder, spec.smb, stamp)
             spec.smbShot != null -> {
-                val shot = smbShot(spec.smbShot, spec.key)
+                val shot = smbShot(context, spec.smbShot, spec.key, stamp)
                 when {
                     shot?.bitmap != null -> shot
                     spec.smb != null -> smbBitmap(spec.smb)?.let { Result(it, shot?.duration ?: 0L) } ?: shot
@@ -448,74 +482,162 @@ object Posters {
         null
     }
 
-    private fun smbShot(media: SmbPoster, key: String, useVlc: Boolean = true): Result? {
+    private fun smbShot(context: Context, media: SmbPoster, key: String, stamp: Int, useVlc: Boolean = true): Result? {
         if (extOf(media.path) == "iso") {
             Trace.w("Poster", "miss ${media.path} iso")
             return null
         }
-        val notes = ArrayList<String>(4)
+        pulse(stamp)
         val link = SmbLink(media.host, media.user, media.pass, media.domain)
+        liveLink = link
+        var staged: File? = null
         try {
             val disk = link.disk(media.share)
-            val remote = SmbLink.openRead(disk, media.path)
             try {
-                var size = media.size
-                if (size <= 0L) size = SmbLink.fileSize(remote)
-                if (size <= 0L) {
-                    Trace.w("Poster", "miss ${media.path} size unknown")
-                    return null
-                }
-                val duration = readDuration(remote, media.path, size)
-                val proxy = StreamProxy(size) { buffer, offset, length ->
-                    synchronized(remote) { remote.read(buffer, offset, 0, length) }
-                }
+                val remote = SmbLink.openRead(disk, media.path)
                 try {
-                    val ext = media.path.substringAfterLast('.', "mkv")
-                    val primary = shotSec(duration, key)
-                    val url = proxy.url(ext)
-                    val embedded = httpFrame(url, primary, notes)
-                    if (embedded != null && !embedded.mostlyBlank()) return Result(embedded, duration)
-                    if (embedded != null) notes += "http blank at ${primary}s"
-                    embedded?.recycle()
+                    pulse(stamp)
+                    var size = media.size
+                    if (size <= 0L) size = SmbLink.fileSize(remote)
+                    if (size <= 0L) {
+                        Trace.w("Poster", "miss ${media.path} size unknown")
+                        return null
+                    }
+                    val stagedFile = stage(context, remote, media.path, size, stamp)
+                    staged = stagedFile
+                    pulse(stamp)
+                    val duration = DurationRead.fromBytes(media.path, headOf(stagedFile))
+                        .takeIf { it > 0L }
+                        ?: DurationRead.fromBytes(media.path, tailOf(stagedFile))
+                    val still = still(stagedFile.absolutePath, 2)
+                        ?: still(stagedFile.absolutePath, 8)
+                    if (still != null) {
+                        Trace.i("Poster", "still ${still.width}x${still.height} ${media.path}")
+                        return Result(still, duration)
+                    }
                     if (!useVlc) return Result(null, duration)
                     val grab = remoteShot
                     if (grab == null) {
-                        notes += "catcher off"
-                        Trace.w("Poster", "miss ${media.path} size=$size ${notes.joinToString("; ")}")
+                        Trace.w("Poster", "miss ${media.path} still empty, catcher off")
                         return Result(null, duration)
                     }
-                    val shot = try {
-                        grab(url, primary, altSec(duration, key, primary))
-                    } catch (error: Exception) {
-                        notes += "vlc ${causeOf(error)}"
-                        null
-                    }
+                    val shot = grab(Uri.fromFile(stagedFile).toString(), 2, 8)
+                    pulse(stamp)
                     if (shot != null) return Result(shot, duration)
-                    notes += "vlc empty at ${primary}s dur=${duration}ms size=$size"
-                    Trace.w("Poster", "miss ${media.path} ${notes.joinToString("; ")}")
+                    Trace.w("Poster", "miss ${media.path} still empty dur=${duration}ms size=$size")
                     return Result(null, duration)
                 } finally {
                     try {
-                        proxy.close()
+                        remote.close()
                     } catch (_: Exception) {
                     }
                 }
             } finally {
                 try {
-                    remote.close()
-                } catch (_: Exception) {
-                }
-                try {
                     disk.close()
                 } catch (_: Exception) {
                 }
             }
+        } catch (stop: Stop) {
+            throw stop
         } catch (error: Exception) {
+            if (stamp != epoch.get()) throw Stop()
             Trace.w("Poster", "miss ${media.path} smb ${causeOf(error)}", error)
             return null
         } finally {
+            if (liveLink === link) liveLink = null
             try {
                 link.close()
+            } catch (_: Exception) {
+            }
+            try {
+                staged?.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun stage(
+        context: Context,
+        remote: com.hierynomus.smbj.share.File,
+        path: String,
+        size: Long,
+        stamp: Int,
+    ): File {
+        val headLen = min(16L * 1024 * 1024, size).toInt()
+        val tailRoom = size - headLen
+        val tailLen = if (tailRoom > 256 * 1024) min(8L * 1024 * 1024, tailRoom).toInt() else 0
+        val head = readSlice(remote, 0L, headLen, stamp) ?: throw java.io.IOException("empty head $path")
+        val tail = if (tailLen > 0) readSlice(remote, size - tailLen, tailLen, stamp) else null
+        pulse(stamp)
+        val file = File(context.cacheDir, "shot-src-${hash(path + size)}")
+        file.parentFile?.mkdirs()
+        java.io.RandomAccessFile(file, "rw").use { raf ->
+            try {
+                raf.setLength(size)
+            } catch (_: Exception) {
+                raf.setLength(0)
+                raf.write(head)
+                return file
+            }
+            raf.seek(0)
+            raf.write(head)
+            if (tail != null) {
+                raf.seek(size - tail.size)
+                raf.write(tail)
+            }
+        }
+        return file
+    }
+
+    private fun headOf(file: File): ByteArray = sliceFile(file, 0L, min(file.length(), 16L * 1024 * 1024).toInt())
+
+    private fun tailOf(file: File): ByteArray {
+        val len = min(file.length(), 8L * 1024 * 1024).toInt()
+        if (len <= 0) return ByteArray(0)
+        return sliceFile(file, (file.length() - len).coerceAtLeast(0L), len)
+    }
+
+    private fun sliceFile(file: File, offset: Long, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        val buf = ByteArray(length)
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            var got = 0
+            while (got < length) {
+                val n = raf.read(buf, got, length - got)
+                if (n <= 0) break
+                got += n
+            }
+            return if (got == length) buf else buf.copyOf(got.coerceAtLeast(0))
+        }
+    }
+
+    private fun still(path: String, sec: Int): Bitmap? {
+        val task = frames.submit(Callable { stillAt(path, sec) })
+        return try {
+            task.get(8, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun stillAt(path: String, sec: Int): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            val frame = frameAt(retriever, sec.coerceAtLeast(1) * 1_000_000L)
+            if (frame != null && !frame.mostlyBlank()) return frame
+            frame?.recycle()
+            val fallback = retriever.getFrameAtTime()
+            if (fallback != null && !fallback.mostlyBlank()) return fallback
+            fallback?.recycle()
+            return null
+        } catch (_: Exception) {
+            return null
+        } finally {
+            try {
+                retriever.release()
             } catch (_: Exception) {
             }
         }
@@ -531,12 +653,18 @@ object Posters {
         return DurationRead.fromBytes(path, tail)
     }
 
-    private fun readSlice(remote: com.hierynomus.smbj.share.File, offset: Long, length: Int): ByteArray? {
+    private fun readSlice(
+        remote: com.hierynomus.smbj.share.File,
+        offset: Long,
+        length: Int,
+        stamp: Int = epoch.get(),
+    ): ByteArray? {
         if (length <= 0) return null
         val buf = ByteArray(length)
         var got = 0
         var at = offset
         while (got < length) {
+            pulse(stamp)
             val n = remote.read(buf, at, got, min(64 * 1024, length - got))
             if (n <= 0) break
             got += n
@@ -625,7 +753,7 @@ object Posters {
         return imageFile(image)
     }
 
-    private fun folderSmb(folder: SmbPoster, image: SmbPoster?): Result? {
+    private fun folderSmb(context: Context, folder: SmbPoster, image: SmbPoster?, stamp: Int): Result? {
         val files = smbCandidates(folder)
         if (files.isEmpty()) {
             Trace.w("Poster", "miss folder ${folder.path} no video inside")
@@ -635,8 +763,10 @@ object Posters {
         val ordered = List(files.size) { files[(start + it) % files.size] }
         for (file in ordered.take(4)) {
             val shot = smbShot(
+                context,
                 folder.copy(path = file.path, size = file.size),
                 "shot:${folder.host}/${folder.share}/${file.path}:${file.size}",
+                stamp,
                 useVlc = false,
             )
             if (shot?.bitmap != null) {
@@ -646,8 +776,10 @@ object Posters {
         }
         val chosen = ordered.first()
         val full = smbShot(
+            context,
             folder.copy(path = chosen.path, size = chosen.size),
             "shot:${folder.host}/${folder.share}/${chosen.path}:${chosen.size}",
+            stamp,
         )
         if (full?.bitmap != null) {
             Trace.i("Poster", "folder ${folder.path} from ${chosen.label}")

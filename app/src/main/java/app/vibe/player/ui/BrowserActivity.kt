@@ -207,6 +207,8 @@ class BrowserActivity : BaseActivity() {
         val snapshot = stack.toList()
         val crumbSnap = crumbs.toList()
         Trace.i("Browse", "load mode=$mode stack=${snapshot.joinToString(" > ")}")
+        Posters.retain(emptyList())
+        catcher?.cancel()
         focused = null
         resetPreview()
         binding.loading.visibility = View.VISIBLE
@@ -222,6 +224,8 @@ class BrowserActivity : BaseActivity() {
             binding.loading.visibility = View.GONE
             result.onSuccess { entries ->
                 Trace.i("Browse", "loaded ${entries.size} rows mode=$mode")
+                Posters.retain(entries.mapNotNull { specFor(it)?.key })
+                catcher?.cancel()
                 adapter.submit(entries)
                 fillDurations(gen, entries)
                 if (entries.isEmpty()) {

@@ -13,8 +13,8 @@ android {
         // Target 22 so Android 6 grants storage at install. Otherwise a crash
         // before the permission dialog leaves no file the projector can show.
         targetSdk = 22
-        versionCode = 23
-        versionName = "1.6.6"
+        versionCode = 25
+        versionName = "1.6.8"
         multiDexEnabled = true
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

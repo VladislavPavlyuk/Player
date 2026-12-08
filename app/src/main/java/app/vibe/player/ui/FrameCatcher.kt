@@ -64,6 +64,14 @@ class FrameCatcher(host: FrameLayout) {
         return result.get()
     }
 
+    fun cancel() {
+        main.post {
+            if (released) return@post
+            token++
+            finish(null)
+        }
+    }
+
     fun shutdown() {
         main.post {
             released = true

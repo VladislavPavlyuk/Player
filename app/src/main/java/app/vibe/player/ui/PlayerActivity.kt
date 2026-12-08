@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.SeekBar
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import app.vibe.player.App
 import app.vibe.player.PlayRequest
@@ -46,6 +47,10 @@ class PlayerActivity : BaseActivity() {
     private var started = false
     private var ended = false
     private var chrome = true
+    private var picking = false
+    private var onSeek = false
+    private var controlIndex = 0
+    private lateinit var controls: List<View>
     private var scrubbing = false
     private var resumeAt = 0L
     private var seekApplied = false
@@ -97,6 +102,7 @@ class PlayerActivity : BaseActivity() {
         }
         wireControls()
         startEngine(req)
+        armControls()
         showChrome()
     }
 
@@ -119,6 +125,15 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun wireControls() {
+        controls = listOf(
+            binding.play, binding.back10, binding.fwd10, binding.restart,
+            binding.subs, binding.audio, binding.speed, binding.ratio,
+        )
+        controls.forEach { it.isFocusable = false }
+        binding.seek.isFocusable = false
+        binding.gesture.isFocusable = false
+        binding.video.descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        binding.video.isFocusable = false
         binding.play.setOnClickListener { toggle() }
         binding.back10.setOnClickListener { seekBy(-10_000) }
         binding.fwd10.setOnClickListener { seekBy(10_000) }
@@ -517,11 +532,62 @@ class PlayerActivity : BaseActivity() {
     private fun hideChrome() {
         if (scrubbing) return
         chrome = false
+        picking = false
+        onSeek = false
+        clearMarks()
         binding.topBar.visibility = View.GONE
         binding.bottomBar.visibility = View.GONE
         binding.scrimTop.visibility = View.GONE
         binding.scrimBottom.visibility = View.GONE
         handler.removeCallbacks(clock)
+    }
+
+    private fun armControls() {
+        picking = true
+        onSeek = false
+        selectControl(controlIndex)
+    }
+
+    private fun selectControl(index: Int) {
+        if (!::controls.isInitialized) return
+        onSeek = false
+        controlIndex = index.coerceIn(0, controls.lastIndex)
+        controls.forEachIndexed { i, view -> view.isSelected = i == controlIndex }
+        binding.seek.isSelected = false
+        binding.position.setTextColor(ContextCompat.getColor(this, R.color.ivory))
+    }
+
+    private fun selectSeek() {
+        if (!::controls.isInitialized) return
+        onSeek = true
+        controls.forEach { it.isSelected = false }
+        binding.seek.isSelected = true
+        binding.position.setTextColor(ContextCompat.getColor(this, R.color.amber))
+    }
+
+    private fun clearMarks() {
+        if (!::controls.isInitialized) return
+        controls.forEach { it.isSelected = false }
+        binding.seek.isSelected = false
+        binding.position.setTextColor(ContextCompat.getColor(this, R.color.ivory))
+    }
+
+    private fun moveControls(dx: Int, dy: Int) {
+        if (onSeek) {
+            when {
+                dx < 0 -> seekBy(-10_000)
+                dx > 0 -> seekBy(10_000)
+                dy > 0 -> selectControl(controlIndex)
+            }
+            return
+        }
+        if (dy < 0 && controlIndex < 4) {
+            selectSeek()
+            return
+        }
+        val column = controlIndex % 4
+        val row = controlIndex / 4
+        selectControl((row + dy).coerceIn(0, 1) * 4 + (column + dx).coerceIn(0, 3))
     }
 
     private fun vlcEventName(type: Int): String = when (type) {
@@ -560,30 +626,54 @@ class PlayerActivity : BaseActivity() {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_SPACE,
             -> {
-                val focused = currentFocus
-                if (!chrome || focused == null || focused === binding.gesture || focused === binding.root) {
+                if (!picking) {
+                    if (!chrome) showChrome()
                     toggle()
                     return true
                 }
+                showChrome()
+                if (onSeek) toggle() else controls[controlIndex].performClick()
+                return true
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                if (chrome && currentFocus is SeekBar) return super.onKeyDown(keyCode, event)
+                if (picking && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    moveControls(-1, 0)
+                    showChrome()
+                    return true
+                }
                 if (event.repeatCount % 2 == 1) return true
                 seekBy(-10_000)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                if (chrome && currentFocus is SeekBar) return super.onKeyDown(keyCode, event)
+                if (picking && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    moveControls(1, 0)
+                    showChrome()
+                    return true
+                }
                 if (event.repeatCount % 2 == 1) return true
                 seekBy(10_000)
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> {
-                if (!chrome) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (!picking) {
                     showChrome()
-                    binding.play.requestFocus()
+                    armControls()
                     return true
                 }
+                moveControls(0, -1)
+                showChrome()
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> {
+                if (!picking) {
+                    showChrome()
+                    armControls()
+                    return true
+                }
+                moveControls(0, 1)
+                showChrome()
+                return true
             }
             KeyEvent.KEYCODE_BACK -> {
                 finish()
