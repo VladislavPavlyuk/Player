@@ -110,17 +110,30 @@ class EntryAdapter(
 
     private inner class Row(val binding: ItemEntryBinding) : RecyclerView.ViewHolder(binding.root) {
         fun bind(entry: Entry) {
-            paintFrame(binding.frame, binding.mark, entry)
+            val video = entry.kind == EntryKind.VIDEO
+            val framed = video || entry.kind == EntryKind.DIR
+            binding.mark.visibility = if (framed) View.GONE else View.VISIBLE
+            if (!framed) {
+                binding.mark.text = badge(entry)
+                binding.mark.setTextColor(
+                    ContextCompat.getColor(binding.mark.context, R.color.mute),
+                )
+            }
+            binding.frame.visibility = if (framed) View.VISIBLE else View.GONE
+            if (framed) {
+                binding.still.text = if (video) monogram(prettyTitle(entry.title)) else "DIR"
+                binding.still.visibility = View.VISIBLE
+                binding.frame.setBackgroundColor(washFor(entry.title))
+                binding.shot.setImageDrawable(null)
+                binding.shot.visibility = View.GONE
+                loadThumb?.invoke(entry, binding.shot)
+            }
             binding.title.text = entry.title
             binding.meta.text = entry.meta
-            binding.shot.setImageDrawable(null)
-            binding.shot.visibility = View.GONE
-            binding.mark.visibility = View.VISIBLE
             binding.remove.visibility = if (entry.kind == EntryKind.SERVER) View.VISIBLE else View.GONE
             binding.remove.setOnClickListener { onRemove(entry) }
             bindWatch(entry)
             hook(binding.root, entry, binding.options)
-            loadThumb?.invoke(entry, binding.shot)
             binding.root.isFocusable = true
             binding.root.isClickable = true
         }
@@ -134,15 +147,20 @@ class EntryAdapter(
             val position = entry.resumeMs.coerceAtLeast(0L)
             if (duration <= 0L) {
                 binding.bar.progress = 0
-                binding.remain.text = if (position >= 1_500L) formatTime(position) else ""
+                binding.remain.text = ""
                 binding.length.text = "—"
                 return
             }
             val watched = position.coerceAtMost(duration)
             val left = ((duration - watched) * 100L / duration).toInt().coerceIn(0, 100)
             val done = duration > 30_000L && position >= duration - 15_000L
+            val started = position >= 1_500L
             binding.bar.progress = if (done) 1000 else ((watched * 1000L) / duration).toInt().coerceIn(0, 1000)
-            binding.remain.text = if (done) "0% left" else "$left% left"
+            binding.remain.text = when {
+                done -> "0% left"
+                !started -> "100% left"
+                else -> "$left% left"
+            }
             binding.length.text = formatTime(duration)
         }
     }

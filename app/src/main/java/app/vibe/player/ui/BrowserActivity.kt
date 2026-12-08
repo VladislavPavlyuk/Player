@@ -61,6 +61,7 @@ class BrowserActivity : BaseActivity() {
     private var generation = 0
     private var grid = false
     private var focused: Entry? = null
+    private var catcher: FrameCatcher? = null
     private val prefs by lazy { getSharedPreferences("vibe.browser", MODE_PRIVATE) }
     private val adapter = EntryAdapter(::onClick, {}, ::options, ::showPreview, ::loadThumb)
     private val gaps = object : RecyclerView.ItemDecoration() {
@@ -117,7 +118,16 @@ class BrowserActivity : BaseActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (catcher == null) catcher = FrameCatcher(binding.root as android.widget.FrameLayout)
+        Posters.remoteShot = { url, sec, alt -> catcher?.grab(url, sec, alt) }
+    }
+
     override fun onStop() {
+        Posters.remoteShot = null
+        catcher?.shutdown()
+        catcher = null
         Posters.close()
         super.onStop()
     }
@@ -379,12 +389,11 @@ class BrowserActivity : BaseActivity() {
 
     private fun applyLayout() {
         val density = resources.displayMetrics.density
-        val previewPx = if (grid) 0 else (280 * density).toInt()
-        val span = ((resources.displayMetrics.widthPixels - previewPx - 56 * density) / (210 * density))
+        val span = ((resources.displayMetrics.widthPixels - 56 * density) / (210 * density))
             .toInt()
             .coerceIn(2, 6)
         binding.list.layoutManager = if (grid) GridLayoutManager(this, span) else LinearLayoutManager(this)
-        binding.preview.visibility = if (grid) View.GONE else View.VISIBLE
+        binding.preview.visibility = View.GONE
         adapter.grid = grid
         adapter.notifyDataSetChanged()
         binding.list.invalidateItemDecorations()
@@ -395,13 +404,19 @@ class BrowserActivity : BaseActivity() {
     }
 
     private fun loadThumb(entry: Entry, image: ImageView) {
-        val mark = (image.parent as? android.view.ViewGroup)?.findViewById<android.widget.TextView>(R.id.mark)
+        val parent = image.parent as? android.view.ViewGroup
+        val mark = parent?.findViewById<android.widget.TextView>(R.id.still)
+            ?: parent?.findViewById(R.id.mark)
         val spec = specFor(entry)
         image.setImageDrawable(null)
         image.visibility = View.GONE
         mark?.visibility = View.VISIBLE
         if (spec == null) return
-        Posters.load(this, image, spec) { bmp ->
+        Posters.load(this, image, spec, onDuration = { ms ->
+            image.post {
+                if (!isDestroyed && ms > 0L) adapter.updateDuration(entry.path, ms)
+            }
+        }) { bmp ->
             if (isDestroyed) return@load
             image.setImageBitmap(bmp)
             image.visibility = View.VISIBLE
@@ -436,20 +451,35 @@ class BrowserActivity : BaseActivity() {
         if (entry.kind != EntryKind.VIDEO && entry.kind != EntryKind.DIR) return null
         return when (mode) {
             Mode.INTERNAL, Mode.EXTERNAL -> when {
-                entry.poster.isNotBlank() -> Posters.Spec(key = "img:${entry.poster}", localImage = entry.poster)
                 entry.kind == EntryKind.VIDEO -> Posters.Spec(
-                    key = "vid:${entry.path}:${entry.size}",
+                    key = "shot:${entry.path}:${entry.size}",
                     localVideo = entry.path,
+                    localImage = entry.poster.ifBlank { null },
                 )
+                entry.kind == EntryKind.DIR -> Posters.Spec(
+                    key = "dirshot:${entry.path}",
+                    folder = entry.path,
+                    localImage = entry.poster.ifBlank { null },
+                )
+                entry.poster.isNotBlank() -> Posters.Spec(key = "img:${entry.poster}", localImage = entry.poster)
                 else -> null
             }
-            Mode.SMB -> if (entry.poster.isBlank()) {
-                null
-            } else {
-                Posters.Spec(
+            Mode.SMB -> when {
+                entry.kind == EntryKind.VIDEO -> Posters.Spec(
+                    key = "shot:$host/$share/${entry.path}:${entry.size}",
+                    smbShot = Posters.SmbPoster(host, share, user, pass, domain, entry.path, entry.size),
+                    smb = if (entry.poster.isBlank()) null else Posters.SmbPoster(host, share, user, pass, domain, entry.poster),
+                )
+                entry.kind == EntryKind.DIR -> Posters.Spec(
+                    key = "dirshot:$host/$share/${entry.path}",
+                    smbFolder = Posters.SmbPoster(host, share, user, pass, domain, entry.path),
+                    smb = if (entry.poster.isBlank()) null else Posters.SmbPoster(host, share, user, pass, domain, entry.poster),
+                )
+                entry.poster.isNotBlank() -> Posters.Spec(
                     key = "smb:$host/$share/${entry.poster}",
                     smb = Posters.SmbPoster(host, share, user, pass, domain, entry.poster),
                 )
+                else -> null
             }
             Mode.DLNA -> null
         }
@@ -457,39 +487,6 @@ class BrowserActivity : BaseActivity() {
 
     private fun showPreview(entry: Entry) {
         focused = entry
-        val video = entry.kind == EntryKind.VIDEO
-        val folder = entry.kind == EntryKind.DIR || entry.kind == EntryKind.UP
-        binding.shot.setImageDrawable(null)
-        binding.shot.visibility = View.GONE
-        binding.shotMark.visibility = View.VISIBLE
-        binding.shotMark.text = when (entry.kind) {
-            EntryKind.VIDEO -> monogram(prettyTitle(entry.title))
-            EntryKind.DIR -> "DIR"
-            EntryKind.UP -> "UP"
-            else -> "Play"
-        }
-        binding.shotFrame.setBackgroundColor(
-            if (video || entry.kind == EntryKind.DIR) washFor(entry.title)
-            else ContextCompat.getColor(this, R.color.panel),
-        )
-        binding.shotTitle.text = if (video) prettyTitle(entry.title) else entry.title
-        val subs = if (entry.subs.isNotEmpty()) "   /   Subs ${entry.subs.size}" else ""
-        binding.shotMeta.text = entry.meta + subs
-        binding.shotPath.text = entry.path
-        binding.shotPlay.visibility = if (video) View.VISIBLE else View.GONE
-        binding.shotRestart.visibility = if (video && entry.resumeMs >= 1_500L) View.VISIBLE else View.GONE
-        binding.shotOpen.visibility = if (folder) View.VISIBLE else View.GONE
-        binding.shotOptions.visibility = if (video || entry.kind == EntryKind.DIR) View.VISIBLE else View.GONE
-        val spec = specFor(entry) ?: return
-        Posters.load(this, binding.shot, spec, onDuration = { ms ->
-            if (isDestroyed || focused !== entry || ms <= 0L) return@load
-            binding.shotMeta.text = entry.meta + subs + "   /   " + formatTime(ms)
-        }) { bmp ->
-            if (isDestroyed || focused !== entry) return@load
-            binding.shot.setImageBitmap(bmp)
-            binding.shot.visibility = View.VISIBLE
-            binding.shotMark.visibility = View.GONE
-        }
     }
 
     private fun resetPreview() {
